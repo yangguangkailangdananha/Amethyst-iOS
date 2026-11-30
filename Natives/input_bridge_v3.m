@@ -22,8 +22,27 @@
 #include "glfw_keycodes.h"
 #include "ios_uikit_bridge.h"
 #include "utils.h"
+#include "mc26/AmethystSDLInput.h"
 
 #include "JavaLauncher.h"
+
+// Minecraft 26.x enables SDL's relative mouse mode when the pointer is hidden;
+// the launcher's isGrabbing flag is never set in that path.
+static BOOL mc26_sdl_relative_mouse(void)
+{
+    static int (*getRelative)(void) = NULL;
+    static BOOL checked = NO;
+    if (!checked) {
+        checked = YES;
+        NSString *path = [NSString stringWithFormat:@"%@/Frameworks/lwjgl343/libSDL3.dylib",
+                          NSBundle.mainBundle.bundlePath];
+        void *handle = dlopen(path.UTF8String, RTLD_NOW | RTLD_GLOBAL);
+        if (handle) {
+            getRelative = (int (*)(void))dlsym(handle, "SDL_GetRelativeMouseMode");
+        }
+    }
+    return getRelative ? getRelative() : NO;
+}
 
 jint (*orig_ProcessImpl_forkAndExec)(JNIEnv *env, jobject process, jint mode, jbyteArray helperpath, jbyteArray prog, jbyteArray argBlock, jint argc, jbyteArray envBlock, jint envc, jbyteArray dir, jintArray std_fds, jboolean redirectErrorStream);
 jlong (*orig_ProcessHandleImpl_isAlive0)(JNIEnv *env, jclass clazz, jlong jpid);
@@ -435,6 +454,8 @@ void CallbackBridge_nativeSetInputReady(BOOL inputReady) {
 }
 
 BOOL CallbackBridge_nativeSendChar(jchar codepoint /* jint codepoint */) {
+    // Minecraft 26.x receives input through SDL3 instead of GLFW.
+    AmethystSDL_SendChar((unsigned int)codepoint);
     if (GLFW_invoke_Char && isInputReady) {
         if (isUseStackQueueCall) {
             sendData(EVENT_TYPE_CHAR, codepoint, 0, 0, 0);
@@ -466,7 +487,12 @@ JNIEXPORT void JNICALL Java_org_lwjgl_glfw_CallbackBridge_nativeSendCursorEnter(
 }
 */
 void CallbackBridge_nativeSendCursorPos(char event, CGFloat x, CGFloat y) {
-    if (!GLFW_invoke_CursorPos || !isInputReady) return;
+    // SDL does not run pojavPumpEvents, so track its own previous position.
+    static CGFloat sdlLastX = 0, sdlLastY = 0;
+    CGFloat deltaX = x - sdlLastX;
+    CGFloat deltaY = y - sdlLastY;
+    sdlLastX = x;
+    sdlLastY = y;
 
     switch (event) {
         case ACTION_DOWN:
@@ -479,8 +505,8 @@ void CallbackBridge_nativeSendCursorPos(char event, CGFloat x, CGFloat y) {
 
         case ACTION_MOVE:
             if (isGrabbing) {
-                cursorX += x - cLastX;
-                cursorY += y - cLastY;
+                cursorX += deltaX;
+                cursorY += deltaY;
             } else {
                 cursorX = x;
                 cursorY = y;
@@ -493,6 +519,23 @@ void CallbackBridge_nativeSendCursorPos(char event, CGFloat x, CGFloat y) {
             break;
     }
 
+    // Feed the position into SDL3 for Minecraft 26.x (no GLFW callbacks there).
+    // MC hides the pointer via SDL relative mode, not the launcher's isGrabbing.
+    BOOL relative = isGrabbing || mc26_sdl_relative_mouse();
+    static int lastRelative = -1;
+    if ((int)relative != lastRelative) {
+        lastRelative = (int)relative;
+        NSLog(@"[MC26/input] cursor relative=%d (grab=%d sdl=%d)", relative, isGrabbing, mc26_sdl_relative_mouse());
+    }
+    if (relative && (event == ACTION_MOVE || event == ACTION_MOVE_MOTION)) {
+        CGFloat relX = (event == ACTION_MOVE_MOTION) ? x : deltaX;
+        CGFloat relY = (event == ACTION_MOVE_MOTION) ? y : deltaY;
+        AmethystSDL_SendCursorPos((float) relX, (float) relY, 1);
+    } else {
+        AmethystSDL_SendCursorPos((float) cursorX, (float) cursorY, 0);
+    }
+
+    if (!GLFW_invoke_CursorPos || !isInputReady) return;
     if (!isUseStackQueueCall) {
         GLFW_invoke_CursorPos((void*) showingWindow, (double) cursorX, (double) cursorY);
     }
@@ -529,6 +572,9 @@ char getKeyModifiers(int key, int action) {
 }
 
 void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
+    // Minecraft 26.x receives keyboard input through SDL3.
+    if (getenv("AME_MC26")) NSLog(@"[MC26/input] key=%d action=%d", key, action);
+    AmethystSDL_SendKey(key, action, mods);
     if (GLFW_invoke_Key && isInputReady) {
         keyDownBuffer[MAX(0, key-31)]=(jbyte)action;
         if (mods == 0) {
@@ -551,6 +597,10 @@ void CallbackBridge_nativeSendKey(int key, int scancode, int action, int mods) {
 }
 
 void CallbackBridge_nativeSendMouseButton(int button, int action, int mods) {
+    if (getenv("AME_MC26")) NSLog(@"[MC26/input] mouse button=%d action=%d", button, action);
+    if (button >= 0) {
+        AmethystSDL_SendMouseButton(button, action);
+    }
     if (isInputReady) {
         if (button == -1) {
         } else if (GLFW_invoke_MouseButton) {
@@ -570,6 +620,7 @@ void CallbackBridge_nativeSendMouseButton(int button, int action, int mods) {
 void CallbackBridge_nativeSendScreenSize(int width, int height) {
     windowWidth = width;
     windowHeight = height;
+    AmethystSDL_SendScreenSize(width, height);
     
     if (isInputReady) {
         if (GLFW_invoke_FramebufferSize) {
@@ -592,6 +643,7 @@ void CallbackBridge_nativeSendScreenSize(int width, int height) {
 }
 
 void CallbackBridge_nativeSendScroll(CGFloat xoffset, CGFloat yoffset) {
+    AmethystSDL_SendScroll((float) xoffset, (float) yoffset);
     if (GLFW_invoke_Scroll && isInputReady) {
         if (isUseStackQueueCall) {
             sendDataFloat(EVENT_TYPE_SCROLL, xoffset, yoffset, 0, 0);
